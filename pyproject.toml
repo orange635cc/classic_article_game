@@ -1,0 +1,6 @@
+[project]
+name = "wenyan-lianliankan"
+version = "0.1.0"
+description = "文言文连连看 · 单机H5短时练习工具"
+requires-python = ">=3.10"
+dependencies = ["flask>=3.0"]
