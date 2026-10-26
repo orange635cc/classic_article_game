@@ -402,18 +402,28 @@ body::before {
 
 .row { display: grid; grid-template-columns: 1fr 42px 1fr; position: relative; z-index: 1; }
 
-/* 句译局：左文言短句较窄，右整句译文更宽 */
-.board-translate .row { grid-template-columns: 0.88fr 26px 1.45fr; }
+/* 关键：左卡占第1列、右卡占第3列，中间列是连线间隙（否则右卡会掉进间隙列被挤成竖排） */
+.card.left { grid-column: 1; }
+.card.right { grid-column: 3; }
+
+/* 句译局：左文言原句、右整句译文；宽画布 + 左窄右宽 */
+.screen-wide { max-width: 660px; }
+
+.board-translate .row { grid-template-columns: 0.86fr 24px 1.5fr; }
 
 .board-translate .card.right {
   text-align: left;
   align-items: flex-start;
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: 15px;
+  line-height: 1.7;
   padding: 11px 14px;
 }
 
-.board-translate .card.left .ctx.full { font-size: 14.5px; line-height: 1.6; }
+.board-translate .card.left .ctx.full {
+  font-size: 15px;
+  line-height: 1.65;
+  letter-spacing: .02em;
+}
 
 .card {
   font-family: var(--song);
@@ -763,6 +773,7 @@ body::before {
   .card.right { font-size: 12.5px; }
   .stat .num { font-size: 22px; }
   .row { grid-template-columns: 1fr 30px 1fr; }
-  .board-translate .row { grid-template-columns: 0.85fr 20px 1.55fr; }
+  .board-translate .row { grid-template-columns: 0.82fr 16px 1.6fr; }
   .board-translate .card.right { font-size: 13.5px; }
+  .board-translate .card.left .ctx.full { font-size: 14px; }
 }

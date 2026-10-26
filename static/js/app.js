@@ -118,8 +118,8 @@ function removeWrong(bankId, pairId) {
 
 let session = null;
 
-function showScreen(html) {
-  $('#app').innerHTML = `<div class="screen screen-in">${html}</div>`;
+function showScreen(html, extra) {
+  $('#app').innerHTML = `<div class="screen screen-in ${extra || ''}">${html}</div>`;
   window.scrollTo(0, 0);
 }
 
@@ -293,6 +293,7 @@ function beginPlay(cfg) {
       <button class="card right" data-pair="${rightOrder[i].id}">${esc(rightOrder[i].right)}</button>
     </div>`).join('');
 
+  const isTranslate = cfg.pairs.some(p => !p.head);
   showScreen(`
     <header class="page-head play-head">
       <button class="back" id="btn-quit">‹</button>
@@ -304,12 +305,12 @@ function beginPlay(cfg) {
       <span id="pair-count">已配对 0 / ${session.total}</span>
       <div class="progress"><i id="pair-bar" style="width:0%"></i></div>
     </div>
-    <p class="play-tip">点击左侧文言词条，再点击右侧释义配对</p>
-    <div class="board ${cfg.pairs.some(p => !p.head) ? 'board-translate' : ''}" id="board">
+    <p class="play-tip">点击左侧文言原句，再点击右侧对应译文配对</p>
+    <div class="board ${isTranslate ? 'board-translate' : ''}" id="board">
       <svg class="link-svg" id="link-svg"></svg>
       ${rows}
     </div>
-  `);
+  `, isTranslate ? 'screen-wide' : '');
 
   session.timerId = setInterval(() => {
     const el = $('#hud-time');
@@ -403,13 +404,13 @@ function drawLink(leftEl, rightEl) {
   const b = board.getBoundingClientRect();
   const l = leftEl.getBoundingClientRect();
   const r = rightEl.getBoundingClientRect();
+  svg.setAttribute('viewBox', `0 0 ${b.width} ${b.height}`);
+  svg.setAttribute('width', b.width);
+  svg.setAttribute('height', b.height);
   const x1 = l.right - b.left - 6;
   const y1 = l.top + l.height / 2 - b.top;
   const x2 = r.left - b.left + 6;
   const y2 = r.top + r.height / 2 - b.top;
-  svg.setAttribute('viewBox', `0 0 ${b.width} ${b.height}`);
-  svg.setAttribute('width', b.width);
-  svg.setAttribute('height', b.height);
   const dx = Math.max(28, (x2 - x1) * 0.42);
   const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
   const ns = 'http://www.w3.org/2000/svg';
