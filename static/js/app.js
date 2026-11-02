@@ -1,20 +1,56 @@
-/* 文言连连看 · 主逻辑（纯前端，本地 localStorage） */
+/* 文言连连看 · 主逻辑（纯前端，本地 localStorage）
+   v3：每日任务 + 打卡 + 各题库累计局数（无关卡） */
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
 
-const STORE_KEY = 'wenyan_llk_v1';
+const STORE_KEY = 'wenyan_llk_v3';
+const LEGACY_KEYS = ['wenyan_llk_v2', 'wenyan_llk_v1'];
 
 function defaultStore() {
-  return { progress: {}, wrong: {}, badges: [], badgeDates: {} };
+  return {
+    wrong: {},
+    badges: [],
+    badgeDates: {},
+    stats: { totalPairs: 0, wrongCleared: 0, retries: 0, playsByBank: { A: 0, B: 0, C: 0 } },
+    daily: { date: null, done: {} },
+    checkins: {},
+  };
+}
+
+/* 旧版数据迁移：错题（pairId 体系不变）、仍存在的徽章、统计；局数从旧 progress.plays 累计 */
+function migrateLegacy(raw) {
+  const legacy = JSON.parse(raw);
+  const s = defaultStore();
+  s.wrong = legacy.wrong || {};
+  s.badges = (legacy.badges || []).filter(id => BADGES.some(b => b.id === id));
+  s.badgeDates = legacy.badgeDates || {};
+  if (legacy.stats) {
+    s.stats.totalPairs = legacy.stats.totalPairs || 0;
+    s.stats.wrongCleared = legacy.stats.wrongCleared || 0;
+    s.stats.retries = legacy.stats.retries || 0;
+  }
+  Object.entries(legacy.progress || {}).forEach(([k, v]) => {
+    const m = /^([ABC])-?L?\d+$/.exec(k);
+    if (m && v && v.plays) s.stats.playsByBank[m[1]] += v.plays;
+  });
+  return s;
 }
 
 function loadStore() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return defaultStore();
-    const s = JSON.parse(raw);
-    return Object.assign(defaultStore(), s);
+    if (raw) {
+      const s = Object.assign(defaultStore(), JSON.parse(raw));
+      s.stats = Object.assign(defaultStore().stats, s.stats || {});
+      s.stats.playsByBank = Object.assign({ A: 0, B: 0, C: 0 }, s.stats.playsByBank || {});
+      return s;
+    }
+    for (const key of LEGACY_KEYS) {
+      const legacy = localStorage.getItem(key);
+      if (legacy) return migrateLegacy(legacy);
+    }
+    return defaultStore();
   } catch (e) { return defaultStore(); }
 }
 
@@ -51,17 +87,49 @@ function fmtDate(ts) {
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-function leftText(p) { return p.head ? `${p.head}（${p.ctx}）` : p.ctx; }
-
-function countDone(bankId) {
-  const bank = bankById(bankId);
-  return bank.levels.filter(lv => store.progress[lv.id] && store.progress[lv.id].done).length;
+function dateStr(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + (offset || 0));
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function countAllDone() { return BANKS.reduce((n, b) => n + countDone(b.id), 0); }
+function todayStr() { return dateStr(0); }
+
+const WEEK_CN = ['日', '一', '二', '三', '四', '五', '六'];
+
+function leftText(p) { return p.head ? `${p.head}（${p.ctx}）` : p.ctx; }
 
 function wrongCount(bankId) { return (store.wrong[bankId] || []).length; }
 function wrongTotal() { return Object.keys(store.wrong).reduce((n, k) => n + store.wrong[k].length, 0); }
+
+function totalPlays() { return BANKS.reduce((n, b) => n + (store.stats.playsByBank[b.id] || 0), 0); }
+
+/* ---------- 每日任务与打卡 ---------- */
+
+function ensureDaily() {
+  const today = todayStr();
+  if (!store.daily || store.daily.date !== today) {
+    store.daily = { date: today, done: {} };
+  }
+  return store.daily;
+}
+
+function dailyAllDone() {
+  const d = ensureDaily();
+  return BANKS.every(b => d.done[b.id]);
+}
+
+function isCheckedInToday() { return !!store.checkins[todayStr()]; }
+
+function streakDays() {
+  let n = 0;
+  let offset = isCheckedInToday() ? 0 : -1;
+  while (store.checkins[dateStr(offset)]) { n += 1; offset -= 1; }
+  return n;
+}
+
+function totalCheckins() { return Object.keys(store.checkins).length; }
 
 /* ---------- 徽章 ---------- */
 
@@ -75,13 +143,22 @@ function unlockBadge(id) {
   return true;
 }
 
-function checkBadgesAfterLevel(bankId, acc) {
+function checkBadgesAfterGame(bankId, acc, time, auto) {
   const news = [];
-  if (!hasBadge('first') && Object.values(store.progress).some(p => p.done)) news.push('first');
-  if (!hasBadge('perfect') && acc === 100) news.push('perfect');
+  const S = store.stats;
+  if (!hasBadge('first') && totalPlays() >= 1) news.push('first');
   if (!hasBadge('streak3') && session.maxStreak >= 3) news.push('streak3');
-  if (!hasBadge('bank') && countDone(bankId) === bankById(bankId).levels.length) news.push('bank');
-  if (!hasBadge('all') && countAllDone() === BANKS.reduce((n, b) => n + b.levels.length, 0)) news.push('all');
+  if (!hasBadge('streak5') && session.maxStreak >= 5) news.push('streak5');
+  if (!hasBadge('perfect') && acc === 100) news.push('perfect');
+  if (!hasBadge('speed') && session.mode === 'game' && auto && time <= 90) news.push('speed');
+  if (!hasBadge('retry1') && session.mode === 'retry') news.push('retry1');
+  if (!hasBadge('clear10') && S.wrongCleared >= 10) news.push('clear10');
+  if (!hasBadge('pairs50') && S.totalPairs >= 50) news.push('pairs50');
+  if (!hasBadge('pairs100') && S.totalPairs >= 100) news.push('pairs100');
+  const bankBadge = { A: 'bankA', B: 'bankB', C: 'bankC' }[bankId];
+  if (bankBadge && !hasBadge(bankBadge) && (S.playsByBank[bankId] || 0) >= 10) news.push(bankBadge);
+  if (!hasBadge('daily1') && isCheckedInToday()) news.push('daily1');
+  if (!hasBadge('daily7') && streakDays() >= 7) news.push('daily7');
   news.forEach(id => {
     store.badges.push(id);
     store.badgeDates[id] = Date.now();
@@ -94,12 +171,11 @@ function badgeById(id) { return BADGES.find(b => b.id === id); }
 
 /* ---------- 错题本 ---------- */
 
-function addWrong(bankId, pair, levelId) {
+function addWrong(bankId, pair) {
   if (!store.wrong[bankId]) store.wrong[bankId] = [];
   if (!store.wrong[bankId].some(w => w.pairId === pair.id)) {
     store.wrong[bankId].push({
       pairId: pair.id,
-      levelId,
       pair: { head: pair.head, ctx: pair.ctx, right: pair.right, note: pair.note },
       at: Date.now(),
     });
@@ -128,12 +204,38 @@ function sealHTML(char, theme, size) {
 }
 
 function renderHome() {
-  const totalLevels = BANKS.reduce((n, b) => n + b.levels.length, 0);
-  const done = countAllDone();
+  const d = ensureDaily();
   const wt = wrongTotal();
+  const plays = totalPlays();
+  const streak = streakDays();
+  const checked = isCheckedInToday();
+  const now = new Date();
+
+  const taskRows = BANKS.map(b => {
+    const ok = !!d.done[b.id];
+    return `
+    <div class="task-row ${ok ? 'done' : ''}" data-bank="${b.id}">
+      ${sealHTML(b.seal, b.theme, 34)}
+      <div class="task-info">
+        <b>${esc(b.name)}</b>
+        <span>随机抽 ${b.perGame} 对 · 即时判分</span>
+      </div>
+      ${ok
+        ? `<span class="task-check">✓</span>`
+        : `<button class="btn btn-mini ${checked ? 'btn-ghost' : 'btn-primary'}">去练习</button>`}
+    </div>`;
+  }).join('');
+
+  const dots = [];
+  for (let i = 6; i >= 0; i--) {
+    const ds = dateStr(-i);
+    const hit = !!store.checkins[ds];
+    const wd = WEEK_CN[new Date(ds.replace(/-/g, '/')).getDay()];
+    dots.push(`<div class="dot-col"><i class="dot ${hit ? 'on' : ''}"></i><span>${i === 0 ? '今' : wd}</span></div>`);
+  }
+
   const cards = BANKS.map(b => {
-    const bd = countDone(b.id);
-    const pct = Math.round(bd / b.levels.length * 100);
+    const n = store.stats.playsByBank[b.id] || 0;
     const w = wrongCount(b.id);
     return `
     <div class="bank-card theme-${b.theme}" data-bank="${b.id}">
@@ -141,13 +243,12 @@ function renderHome() {
         ${sealHTML(b.seal, b.theme)}
         <div class="bank-title">
           <div class="bank-name">${esc(b.name)}</div>
-          <div class="bank-desc">${esc(b.desc)}</div>
+          <div class="bank-desc">${esc(b.desc)} · 题池 ${b.pool.length} 对</div>
         </div>
-        <div class="bank-count">${bd}<span>/${b.levels.length}关</span></div>
+        <div class="bank-count">${n}<span>局</span></div>
       </div>
-      <div class="progress"><i style="width:${pct}%"></i></div>
       <div class="bank-foot">
-        <span>${bd === b.levels.length ? '已通关' : (bd === 0 ? '未开始' : '进行中')}</span>
+        <span>累计练习 ${n} 局 · 随机抽题</span>
         <span class="wrong-hint">${w ? `错题 ${w} 道` : '暂无错题'}</span>
       </div>
     </div>`;
@@ -163,9 +264,31 @@ function renderHome() {
           <p class="hero-sub">左文右义 · 十分钟通关</p>
         </div>
       </div>
-      <p class="hero-stat">已通 ${done} / ${totalLevels} 关 · 徽章 ${store.badges.length} / ${BADGES.length} 枚</p>
+      <p class="hero-stat">累计 ${plays} 局 · 徽章 ${store.badges.length} / ${BADGES.length} 枚</p>
     </header>
+
+    <div class="daily-card ${checked ? 'checked' : ''}">
+      <div class="daily-head">
+        <div class="daily-title">
+          ${sealHTML('日', checked ? 'cinnabar' : 'ink', 34)}
+          <div><b>今日任务</b><span>${now.getMonth() + 1} 月 ${now.getDate()} 日 · 周${WEEK_CN[now.getDay()]}</span></div>
+        </div>
+        ${checked
+          ? `<span class="checkin-stamp">已打卡</span>`
+          : `<span class="daily-pending">差 ${BANKS.filter(b => !d.done[b.id]).length} 项</span>`}
+      </div>
+      <div class="task-list">${taskRows}</div>
+      <div class="daily-foot">
+        <div class="dot-row">${dots.join('')}</div>
+        <p class="daily-stat">${checked
+          ? `已连续打卡 ${streak} 天 · 累计 ${totalCheckins()} 天`
+          : `完成三项任务即打卡 · 已连续 ${streak} 天`}</p>
+      </div>
+    </div>
+
+    <p class="section-label">题库 · 点击开始一局</p>
     <div class="bank-list">${cards}</div>
+
     <div class="home-entries">
       <button class="entry" id="btn-wrongbook">
         ${sealHTML('错', 'ink', 40)}
@@ -181,72 +304,29 @@ function renderHome() {
     <p class="home-foot">进度与成就仅保存在本机浏览器 · 数据无联网</p>
   `);
 
-  $$('.bank-card').forEach(c => c.addEventListener('click', () => renderLevels(c.dataset.bank)));
+  $$('.task-row[data-bank]').forEach(row => {
+    row.addEventListener('click', e => {
+      if (e.target.closest('button') || row.classList.contains('done')) {
+        if (!e.target.closest('button')) return;
+      }
+      if (e.target.closest('button')) { startGame(row.dataset.bank); return; }
+      if (!row.classList.contains('done')) startGame(row.dataset.bank);
+    });
+  });
+  $$('.bank-card[data-bank]').forEach(c => c.addEventListener('click', () => startGame(c.dataset.bank)));
   $('#btn-wrongbook').addEventListener('click', renderWrongBook);
   $('#btn-badges').addEventListener('click', renderBadges);
 }
 
-function renderLevels(bankId) {
-  const bank = bankById(bankId);
-  const rows = bank.levels.map(lv => {
-    const p = store.progress[lv.id];
-    const done = p && p.done;
-    const acc = done ? `最佳正确率 ${p.bestAcc}%` : '尚未开始';
-    const time = done && isFinite(p.bestTime) ? ` · 最快 ${fmtTime(p.bestTime)}` : '';
-    return `
-    <div class="level-card ${done ? 'done' : ''}" data-level="${lv.id}">
-      <div class="level-mark">${done ? '✓' : lv.name.replace('第 ', '').replace(' 关', '')}</div>
-      <div class="level-info">
-        <b>${esc(lv.name)}</b>
-        <span>${acc}${time}</span>
-      </div>
-      <button class="btn btn-mini ${done ? 'btn-ghost' : 'btn-primary'}">${done ? '再练' : '进入'}</button>
-    </div>`;
-  }).join('');
-
-  const w = wrongCount(bankId);
-  showScreen(`
-    <header class="page-head">
-      <button class="back" id="btn-back">‹</button>
-      <div class="page-title">
-        ${sealHTML(bank.seal, bank.theme, 36)}
-        <div><b>${esc(bank.name)}</b><span>${esc(bank.desc)}</span></div>
-      </div>
-    </header>
-    <p class="section-label">关卡</p>
-    <div class="level-list">${rows}</div>
-    ${w ? `
-    <p class="section-label">错题</p>
-    <div class="level-card retry">
-      <div class="level-mark">错</div>
-      <div class="level-info"><b>错题重练</b><span>本题库错题 ${w} 道，逐对消灭</span></div>
-      <button class="btn btn-mini btn-gold" id="btn-retry">重练</button>
-    </div>` : ''}
-  `);
-
-  $('#btn-back').addEventListener('click', renderHome);
-  $$('.level-card[data-level]').forEach(c => {
-    c.addEventListener('click', e => {
-      if (e.target.closest('button')) return;
-      startLevel(bankId, c.dataset.level);
-    });
-  });
-  $$('.level-card[data-level] .btn').forEach(b => {
-    b.addEventListener('click', () => startLevel(bankId, b.closest('.level-card').dataset.level));
-  });
-  const retryBtn = $('#btn-retry');
-  if (retryBtn) retryBtn.addEventListener('click', () => startRetry(bankId));
-}
-
 /* ---------- 对局 ---------- */
 
-function startLevel(bankId, levelId) {
+function startGame(bankId) {
   const bank = bankById(bankId);
-  const level = bank.levels.find(lv => lv.id === levelId);
+  const pairs = shuffle(bank.pool).slice(0, bank.perGame);
   beginPlay({
-    mode: 'level', bankId, levelId,
-    title: `${bank.name} · ${level.name}`,
-    pairs: level.pairs.map(p => Object.assign({}, p)),
+    mode: 'game', bankId,
+    title: `${bank.name} · 随机一局`,
+    pairs,
   });
 }
 
@@ -254,9 +334,9 @@ function startRetry(bankId) {
   const bank = bankById(bankId);
   const wrongs = store.wrong[bankId] || [];
   if (!wrongs.length) { toast('错题本已清空', 'warn'); return; }
-  const picked = shuffle(wrongs).slice(0, 6);
+  const picked = shuffle(wrongs).slice(0, bank.perGame);
   beginPlay({
-    mode: 'retry', bankId, levelId: null,
+    mode: 'retry', bankId,
     title: `${bank.name} · 错题重练`,
     pairs: picked.map(w => Object.assign({ id: w.pairId }, w.pair)),
   });
@@ -268,7 +348,6 @@ function beginPlay(cfg) {
   session = {
     mode: cfg.mode,
     bankId: cfg.bankId,
-    levelId: cfg.levelId,
     title: cfg.title,
     pairs: cfg.pairs,
     total: cfg.pairs.length,
@@ -305,7 +384,7 @@ function beginPlay(cfg) {
       <span id="pair-count">已配对 0 / ${session.total}</span>
       <div class="progress"><i id="pair-bar" style="width:0%"></i></div>
     </div>
-    <p class="play-tip">点击左侧文言原句，再点击右侧对应译文配对</p>
+    <p class="play-tip">点击左侧文言词条，再点击右侧释义配对</p>
     <div class="board ${isTranslate ? 'board-translate' : ''}" id="board">
       <svg class="link-svg" id="link-svg"></svg>
       ${rows}
@@ -319,9 +398,9 @@ function beginPlay(cfg) {
 
   $('#btn-quit').addEventListener('click', () => {
     clearInterval(session.timerId);
-    renderLevels(session.bankId);
+    renderHome();
   });
-  $('#btn-finish').addEventListener('click', () => finishLevel(false));
+  $('#btn-finish').addEventListener('click', () => finishGame(false));
   $('#board').addEventListener('click', onBoardClick);
 }
 
@@ -360,7 +439,11 @@ function judge(leftId, rightId) {
     session.streak += 1;
     session.maxStreak = Math.max(session.maxStreak, session.streak);
     const removed = session.mode === 'retry' && !session.firstTryWrong.has(leftId);
-    if (removed) removeWrong(session.bankId, leftId);
+    if (removed) {
+      removeWrong(session.bankId, leftId);
+      store.stats.wrongCleared += 1;
+      saveStore();
+    }
 
     drawLink(leftEl, rightEl);
     leftEl.classList.remove('selected');
@@ -378,11 +461,14 @@ function judge(leftId, rightId) {
     if (session.streak === 3 && unlockBadge('streak3')) {
       setTimeout(() => toast(`<b>三连告捷！</b><span>连续配对三题正确，解锁徽章「三连告捷」</span>`, 'gold', 3500), 4500);
     }
+    if (session.streak === 5 && unlockBadge('streak5')) {
+      setTimeout(() => toast(`<b>五连贯珠！</b><span>连续配对五题正确，解锁徽章「五连贯珠」</span>`, 'gold', 3500), 4500);
+    }
 
     if (n === session.total) {
       session.finished = true;
       clearInterval(session.timerId);
-      setTimeout(() => finishLevel(true), 1100);
+      setTimeout(() => finishGame(true), 1100);
     }
   } else {
     session.streak = 0;
@@ -393,7 +479,7 @@ function judge(leftId, rightId) {
       void el.offsetWidth;
       el.classList.add('shake');
     });
-    toast(`<b>✘ 配对有误${first ? '' : ''}</b><span>「${esc(pair.head || pair.ctx)}」的正确释义是「${esc(pair.right)}」</span><em>${esc(pair.note)}</em>`, 'err', 4200);
+    toast(`<b>✘ 配对有误</b><span>「${esc(pair.head || pair.ctx)}」的正确释义是「${esc(pair.right)}」</span><em>${esc(pair.note)}</em>`, 'err', 4200);
   }
 }
 
@@ -430,7 +516,7 @@ function drawLink(leftEl, rightEl) {
 
 /* ---------- 结算 ---------- */
 
-function finishLevel(auto) {
+function finishGame(auto) {
   if (!session || session.settled) return;
   session.settled = true;
   session.finished = true;
@@ -441,27 +527,38 @@ function finishLevel(auto) {
   const acc = session.total ? Math.round((session.total - wrongList.length) / session.total * 100) : 0;
   const time = elapsedSec();
 
-  if (session.mode === 'level') {
-    wrongList.forEach(p => addWrong(session.bankId, p, session.levelId));
-    const prog = store.progress[session.levelId] || (store.progress[session.levelId] = {});
-    prog.done = true;
-    prog.plays = (prog.plays || 0) + 1;
-    prog.bestAcc = Math.max(prog.bestAcc || 0, acc);
-    prog.bestTime = Math.min(isFinite(prog.bestTime) ? prog.bestTime : Infinity, time);
-    saveStore();
-  }
+  let taskJustDone = false;
+  let checkinJustNow = false;
 
-  const newBadges = session.mode === 'level' ? checkBadgesAfterLevel(session.bankId, acc) : [];
-  renderResult({ acc, time, wrongList, newBadges, auto });
+  if (session.mode === 'game') {
+    store.stats.playsByBank[session.bankId] = (store.stats.playsByBank[session.bankId] || 0) + 1;
+    wrongList.forEach(p => addWrong(session.bankId, p));
+    const d = ensureDaily();
+    if (!d.done[session.bankId]) {
+      d.done[session.bankId] = true;
+      taskJustDone = true;
+    }
+    if (dailyAllDone() && !isCheckedInToday()) {
+      store.checkins[todayStr()] = true;
+      checkinJustNow = true;
+    }
+  } else if (session.mode === 'retry') {
+    store.stats.retries += 1;
+  }
+  store.stats.totalPairs += session.matched.size;
+  saveStore();
+
+  const newBadges = checkBadgesAfterGame(session.bankId, acc, time, auto);
+  renderResult({ acc, time, wrongList, newBadges, auto, taskJustDone, checkinJustNow });
 }
 
 function renderResult(r) {
-  const bank = bankById(session.bankId);
-  const levelIdx = bank.levels.findIndex(lv => lv.id === session.levelId);
-  const nextLevel = levelIdx >= 0 ? bank.levels[levelIdx + 1] : null;
   const remainWrong = wrongCount(session.bankId);
+  const d = ensureDaily();
+  const checked = isCheckedInToday();
+  const streak = streakDays();
 
-  const stampText = r.acc === 100 ? '完璧' : (r.auto ? '通关' : '收笔');
+  const stampText = r.acc === 100 ? '完璧' : (r.auto ? '完局' : '收笔');
   const stats = `
     <div class="stat">
       <b class="num cinnabar">${r.acc}<i>%</i></b>
@@ -474,6 +571,16 @@ function renderResult(r) {
     <div class="stat">
       <b class="num">${r.wrongList.length}</b>
       <span>错题</span>
+    </div>`;
+
+  const taskLine = BANKS.map(b =>
+    `<span class="titem ${d.done[b.id] ? 'on' : ''}">${b.name}${d.done[b.id] ? ' ✓' : ' ·'}</span>`).join('');
+
+  const dailyHTML = `
+    <div class="daily-result ${checked ? 'on' : ''}">
+      ${checked
+        ? `${sealHTML('卯', 'cinnabar', 40)}<div><b>今日已打卡</b><span>已连续打卡 ${streak} 天 · 累计 ${totalCheckins()} 天</span></div>`
+        : `<div class="dr-plain"><b>今日任务</b><span>${taskLine}</span></div>`}
     </div>`;
 
   const wrongHTML = r.wrongList.length ? `
@@ -498,13 +605,8 @@ function renderResult(r) {
     </div>` : '';
 
   const buttons = [];
-  if (remainWrong) buttons.push(`<button class="btn btn-primary" id="r-retry">错题重练（剩 ${remainWrong} 道）</button>`);
-  if (nextLevel) buttons.push(`<button class="btn btn-primary" id="r-next">下一关 · ${esc(nextLevel.name)}</button>`);
-  if (remainWrong || nextLevel) {
-    buttons.push(`<button class="btn btn-ghost" id="r-bank2">返回题库</button>`);
-  } else {
-    buttons.push(`<button class="btn btn-primary" id="r-bank2">返回题库</button>`);
-  }
+  buttons.push(`<button class="btn btn-primary" id="r-again">再来一局</button>`);
+  if (remainWrong) buttons.push(`<button class="btn btn-gold" id="r-retry">错题重练（剩 ${remainWrong} 道）</button>`);
   buttons.push(`<button class="btn btn-ghost" id="r-home">返回首页</button>`);
 
   showScreen(`
@@ -513,20 +615,21 @@ function renderResult(r) {
       <p class="result-sub">${esc(session.title)}</p>
     </div>
     <div class="stat-row">${stats}</div>
+    ${dailyHTML}
     ${badgeHTML}
     ${wrongHTML}
     <div class="result-actions">${buttons.join('')}</div>
   `);
 
-  const doRetry = () => startRetry(session.bankId);
-  const elRetry = $('#r-retry'); if (elRetry) elRetry.addEventListener('click', doRetry);
-  const elNext = $('#r-next'); if (elNext) elNext.addEventListener('click', () => startLevel(session.bankId, nextLevel.id));
-
-  const elBank2 = $('#r-bank2'); if (elBank2) elBank2.addEventListener('click', () => renderLevels(session.bankId));
+  $('#r-again').addEventListener('click', () => startGame(session.bankId));
+  const elRetry = $('#r-retry'); if (elRetry) elRetry.addEventListener('click', () => startRetry(session.bankId));
   $('#r-home').addEventListener('click', renderHome);
 
+  if (r.checkinJustNow) {
+    setTimeout(() => toast(`<b>打卡成功！</b><span>今日三项任务全部完成，已连续打卡 ${streakDays()} 天</span>`, 'gold', 4000), 300);
+  }
   if (r.newBadges.length) {
-    setTimeout(() => showBadgeModal(r.newBadges), 600);
+    setTimeout(() => showBadgeModal(r.newBadges), 700);
   }
 }
 
